@@ -224,6 +224,21 @@ def grab_png(path):
             u.SetThreadDpiAwarenessContext(old)
 
 
+@contextmanager
+def com_thread():
+    """COM en MTA para el hilo que graba. soundcard inicializa COM una sola vez, en el hilo que
+    lo importa; si ese hilo ya era STA (pythonnet/pywebview lo dejan así) su CoInitializeEx falla
+    calladito, el proceso se queda sin MTA y los hilos de captura revientan con 0x800401f0
+    (CO_E_NOTINITIALIZED). Cada hilo que toque el audio se inicializa solo y se limpia al salir."""
+    ole32 = ctypes.windll.ole32
+    hr = ole32.CoInitializeEx(None, 0x0)   # COINIT_MULTITHREADED; S_OK=0, S_FALSE=1
+    try:
+        yield
+    finally:
+        if hr in (0, 1):                   # solo se des-inicializa lo que este hilo inicializó
+            ole32.CoUninitialize()
+
+
 class Recorder:
     """Escribe micro y loopback a WAV en disco en vivo (a prueba de crash)."""
     def __init__(self, mic_path, loop_path):
@@ -244,7 +259,7 @@ class Recorder:
     def _cap(self, device, path, is_mic):
         w = _open_wav(path)
         try:
-            with device.recorder(samplerate=SR, channels=1, blocksize=BLOCK) as r:
+            with com_thread(), device.recorder(samplerate=SR, channels=1, blocksize=BLOCK) as r:
                 while not self.stop_evt.is_set():
                     b = r.record(numframes=BLOCK)
                     if self.pause_evt.is_set() or (is_mic and self.mute_evt.is_set()):
@@ -2794,7 +2809,7 @@ class Api:
 
         def cap(k):
             try:
-                with devs[k].recorder(samplerate=SR, channels=1, blocksize=BLOCK) as r:
+                with com_thread(), devs[k].recorder(samplerate=SR, channels=1, blocksize=BLOCK) as r:
                     lv = max(rms(r.record(numframes=BLOCK)) for _ in range(SR * secs // BLOCK))
                 out[k] = {"level": round(lv, 4), "ok": lv > VOICE}
             except Exception as e:
@@ -3140,6 +3155,19 @@ def selftest():
     busy = {"status": "done", "stage": "Resumiendo… 2/4", "pid": 999999999}
     assert _stale(busy) and _view(busy)["stage"] == ""   # un resumen huérfano no gira para siempre
     assert not _stale({"status": "done", "stage": "", "pid": 999999999})
+
+    if os.name == "nt":      # hilo de captura con COM listo: sin esto, 0x800401f0 y WAV vacíos
+        res = []
+
+        def _com_chk():
+            with com_thread():
+                hr = ctypes.windll.ole32.CoInitializeEx(None, 0x0)
+                res.append(hr)               # S_FALSE (1): ya estaba inicializado en MTA
+                if hr in (0, 1):
+                    ctypes.windll.ole32.CoUninitialize()
+        t = threading.Thread(target=_com_chk)
+        t.start(); t.join()
+        assert res == [1], res
 
     global NOTAS, SETTINGS_PATH              # todo de juguete, no toca las notas reales
     import tempfile
